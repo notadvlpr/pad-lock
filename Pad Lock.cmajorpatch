@@ -1,0 +1,17 @@
+{
+  "CmajorVersion": 1,
+  "ID": "com.padlock.synth",
+  "version": "1.0.0",
+  "name": "Pad Lock",
+  "description": "Polyphonic Ogun & Paulstretch-inspired spectral pad synthesizer",
+  "manufacturer": "Cmajor DSP",
+  "category": "synth",
+  "isInstrument": true,
+  "source": "Pad Lock.cmajor",
+  "view": {
+    "src": "index.js",
+    "width": 760,
+    "height": 580,
+    "resizable": true
+  }
+}

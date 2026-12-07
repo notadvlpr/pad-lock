@@ -1,0 +1,1024 @@
+namespace SpectralConfig
+{
+    const int FFT_SIZE      = 4096;
+    const int HALF_FFT      = 2048;
+    const int NUM_BINS      = 2049;
+    const int NUM_FRAMES    = 128;
+    const int HOP_SIZE      = 1024;
+    const int OLA_SIZE      = 16384;
+    const int OLA_MASK      = 16383;
+    const int NUM_VOICES    = 8;
+
+    const float PI          = 3.14159265359f;
+    const float TWO_PI      = 6.28318530718f;
+    const float REF_FREQ    = 261.625565f; // Middle C (C4)
+
+    int getScaleMask (int scaleIdx)
+    {
+        if (scaleIdx == 0) return 4095; // Chromatic        (0b111111111111)
+        if (scaleIdx == 1) return 2741; // Major (Ionian)   (0b101010110101)
+        if (scaleIdx == 2) return 1453; // Natural Minor    (0b010110101101)
+        if (scaleIdx == 3) return 1709; // Dorian           (0b011010101101)
+        if (scaleIdx == 4) return 1451; // Phrygian         (0b010110101011)
+        if (scaleIdx == 5) return 1193; // Minor Pentatonic (0b010010101001)
+        if (scaleIdx == 6) return 661;  // Major Pentatonic (0b001010010101)
+        if (scaleIdx == 7) return 161;  // Sus4 / Fifths    (0b000010100001)
+        return 1453;
+    }
+
+    struct FrameData
+    {
+        int frameIndex;
+        float[NUM_BINS] bins;
+    }
+
+    struct SampleInfo
+    {
+        float sampleRate;
+        float detectedF0;
+    }
+
+    struct VoiceEvent
+    {
+        int type; // 1 = NoteOn, 2 = NoteOff, 3 = PitchBend, 4 = AllNotesOff
+        int note;
+        float velocity;
+        float bendSemitones;
+    }
+}
+
+graph PadLock [[ main ]]
+{
+    input event std::midi::Message midiIn;
+    output stream float<2> out;
+
+    input event float markerPos    [[ name: "Marker Position", min: 0.0,    max: 1.0,     init: 0.25 ]];
+    input event float markerWidth  [[ name: "Marker Width",    min: 0.0,    max: 1.0,     init: 0.15 ]];
+    input event float spectralTilt [[ name: "Spectral Tilt",   min: 0.0,    max: 1.0,     init: 0.25 ]];
+    input event float stereoWidth  [[ name: "Stereo Width",    min: 0.0,    max: 1.0,     init: 0.90 ]];
+    input event float attack       [[ name: "Attack",          min: 0.005,  max: 5.0,     init: 0.30,   unit: "s" ]];
+    input event float decay        [[ name: "Decay",           min: 0.01,   max: 5.0,     init: 0.90,   unit: "s" ]];
+    input event float sustain      [[ name: "Sustain",         min: 0.0,    max: 1.0,     init: 0.80 ]];
+    input event float release      [[ name: "Release",         min: 0.01,   max: 8.0,     init: 1.40,   unit: "s" ]];
+    input event float masterGain   [[ name: "Master Gain",     min: -48.0,  max: 12.0,    init: -6.0,   unit: "dB" ]];
+
+    input event int   quantMode    [[ name: "Quantize Mode",   min: 0,      max: 2,       init: 0,      text: "Off|Snap|Delete" ]];
+    input event int   rootKey      [[ name: "Root Key",        min: 0,      max: 11,      init: 0,      text: "C|C#|D|D#|E|F|F#|G|G#|A|A#|B" ]];
+    input event int   scaleType    [[ name: "Scale Type",      min: 0,      max: 7,       init: 2,      text: "Chromatic|Major|Minor|Dorian|Phrygian|Min Pent|Maj Pent|Sus4/5ths" ]];
+    input event float retuneAmount [[ name: "Retune Amount",   min: 0.0,    max: 1.0,     init: 1.0 ]];
+    input event float hfProtect    [[ name: "HF Protect",      min: 1000.0, max: 16000.0, init: 4500.0, unit: "Hz" ]];
+    input event float subClean     [[ name: "Sub Clean",       min: 0.0,    max: 1.0,     init: 0.0 ]];
+
+    input event SpectralConfig::FrameData  frameUpload;
+    input event SpectralConfig::SampleInfo sampleInfo;
+
+    node allocator = VoiceAllocator;
+    node voices    = SpectralVoice[SpectralConfig::NUM_VOICES];
+    node master    = MasterStage;
+
+    connection
+    {
+        midiIn             -> allocator.midiIn;
+        allocator.voiceOut -> voices.voiceIn;
+
+        markerPos          -> voices.markerPos;
+        markerWidth        -> voices.markerWidth;
+        spectralTilt       -> voices.spectralTilt;
+        stereoWidth        -> voices.stereoWidth;
+        attack             -> voices.attack;
+        decay              -> voices.decay;
+        sustain            -> voices.sustain;
+        release            -> voices.release;
+
+        quantMode          -> voices.quantMode;
+        rootKey            -> voices.rootKey;
+        scaleType          -> voices.scaleType;
+        retuneAmount       -> voices.retuneAmount;
+        hfProtect          -> voices.hfProtect;
+        subClean           -> voices.subClean;
+
+        frameUpload        -> voices.frameUpload;
+        sampleInfo         -> voices.sampleInfo;
+
+        voices.out         -> master.in;
+        masterGain         -> master.masterGain;
+        master.out         -> out;
+    }
+}
+
+processor VoiceAllocator
+{
+    input event std::midi::Message midiIn;
+    output event SpectralConfig::VoiceEvent voiceOut[SpectralConfig::NUM_VOICES];
+
+    int[SpectralConfig::NUM_VOICES] activeNote;
+    bool[SpectralConfig::NUM_VOICES] isGated;
+    int[SpectralConfig::NUM_VOICES] noteAge;
+    int ageCounter = 0;
+
+    void init()
+    {
+        for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+        {
+            wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+            activeNote[v] = -1;
+            isGated[v] = false;
+            noteAge[v] = 0;
+        }
+    }
+
+    event midiIn (std::midi::Message m)
+    {
+        if (m.isNoteOn())
+        {
+            int note = m.getNoteNumber();
+            float vel = m.getFloatVelocity();
+            ++ageCounter;
+
+            // Reuse same note if already active, otherwise find free or oldest voice
+            int chosen = -1;
+            for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+            {
+                wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                if (activeNote[v] == note)
+                {
+                    chosen = i;
+                    break;
+                }
+            }
+
+            if (chosen < 0)
+            {
+                for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+                {
+                    wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                    if (! isGated[v] && activeNote[v] < 0)
+                    {
+                        chosen = i;
+                        break;
+                    }
+                }
+            }
+
+            if (chosen < 0)
+            {
+                int oldestAge = 2147483647;
+                chosen = 0;
+                for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+                {
+                    wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                    int score = noteAge[v] + (isGated[v] ? 100000 : 0);
+                    if (score < oldestAge)
+                    {
+                        oldestAge = score;
+                        chosen = i;
+                    }
+                }
+            }
+
+            wrap<SpectralConfig::NUM_VOICES> target = wrap<SpectralConfig::NUM_VOICES> (chosen);
+            activeNote[target] = note;
+            isGated[target] = true;
+            noteAge[target] = ageCounter;
+
+            SpectralConfig::VoiceEvent ev;
+            ev.type = 1;
+            ev.note = note;
+            ev.velocity = vel;
+            ev.bendSemitones = 0.0f;
+            voiceOut[target] <- ev;
+        }
+        else if (m.isNoteOff())
+        {
+            int note = m.getNoteNumber();
+            for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+            {
+                wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                if (activeNote[v] == note && isGated[v])
+                {
+                    isGated[v] = false;
+                    SpectralConfig::VoiceEvent ev;
+                    ev.type = 2;
+                    ev.note = note;
+                    ev.velocity = 0.0f;
+                    ev.bendSemitones = 0.0f;
+                    voiceOut[v] <- ev;
+                }
+            }
+        }
+        else if (m.isPitchWheel())
+        {
+            float bend = ((float (m.getPitchWheelValue()) - 8192.0f) / 8192.0f) * 2.0f;
+            SpectralConfig::VoiceEvent ev;
+            ev.type = 3;
+            ev.note = 0;
+            ev.velocity = 0.0f;
+            ev.bendSemitones = bend;
+
+            for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+            {
+                wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                voiceOut[v] <- ev;
+            }
+        }
+        else if (m.isAllNotesOff() || m.isAllSoundOff())
+        {
+            SpectralConfig::VoiceEvent ev;
+            ev.type = 4;
+            ev.note = 0;
+            ev.velocity = 0.0f;
+            ev.bendSemitones = 0.0f;
+
+            for (int i = 0; i < SpectralConfig::NUM_VOICES; ++i)
+            {
+                wrap<SpectralConfig::NUM_VOICES> v = wrap<SpectralConfig::NUM_VOICES> (i);
+                activeNote[v] = -1;
+                isGated[v] = false;
+                voiceOut[v] <- ev;
+            }
+        }
+    }
+}
+
+processor SpectralVoice
+{
+    input event SpectralConfig::VoiceEvent voiceIn;
+    input event float markerPos;
+    input event float markerWidth;
+    input event float spectralTilt;
+    input event float stereoWidth;
+    input event float attack;
+    input event float decay;
+    input event float sustain;
+    input event float release;
+
+    input event int   quantMode;
+    input event int   rootKey;
+    input event int   scaleType;
+    input event float retuneAmount;
+    input event float hfProtect;
+    input event float subClean;
+
+    input event SpectralConfig::FrameData  frameUpload;
+    input event SpectralConfig::SampleInfo sampleInfo;
+
+    output stream float<2> out;
+
+    // 128 x 2049 Spectral Magnitude Table
+    float32[SpectralConfig::NUM_BINS][SpectralConfig::NUM_FRAMES] spectralTable;
+
+    // Precomputed FFT & Window Tables
+    float[SpectralConfig::FFT_SIZE] hannWindow;
+    int[SpectralConfig::FFT_SIZE] bitRevTable;
+    float[SpectralConfig::HALF_FFT] twiddleCos;
+    float[SpectralConfig::HALF_FFT] twiddleSin;
+
+    // Precomputed Spectral Autotune Lookup Tables (zero audio-thread allocations)
+    int[SpectralConfig::NUM_BINS]   targetCenterBin;
+    float[SpectralConfig::NUM_BINS] binAlpha;
+    float[SpectralConfig::NUM_BINS] deleteGain;
+    int[SpectralConfig::NUM_BINS]   binZone; // 1 = Sub, 2 = Protected Fundamental, 3 = Autotune
+
+    // Scratch IFFT & Probed Magnitude Buffers
+    float[SpectralConfig::NUM_BINS] probedMags;
+    float[SpectralConfig::NUM_BINS] quantMags;
+    float[SpectralConfig::FFT_SIZE] fftReal;
+    float[SpectralConfig::FFT_SIZE] fftImag;
+
+    // Circular Overlap-Add Buffers
+    float[SpectralConfig::OLA_SIZE] olaLeft;
+    float[SpectralConfig::OLA_SIZE] olaRight;
+
+    int writePos = 0;
+    float64 totalReadSamples = 0.0;
+    float64 totalWrittenSamples = 0.0;
+
+    // Smoothed Parameters
+    float targetMarkerPos    = 0.25f;
+    float targetMarkerWidth  = 0.15f;
+    float targetSpectralTilt = 0.25f;
+    float targetStereoWidth  = 0.90f;
+
+    float curMarkerPos       = 0.25f;
+    float curMarkerWidth     = 0.15f;
+    float curSpectralTilt    = 0.25f;
+    float curStereoWidth     = 0.90f;
+
+    // Scale Quantization & Sample Calibration State
+    int   curQuantMode       = 0;     // 0 = Off, 1 = Snap, 2 = Delete
+    int   curRootKey         = 0;     // 0..11 (C..B)
+    int   curScaleType       = 2;     // 0..7  (Default: Natural Minor)
+    float curRetuneAmount    = 1.0f;
+    float curHfProtect       = 4500.0f;
+    float curSubClean        = 0.0f;
+
+    float sampleNativeRate   = 44100.0f;
+    float sampleDetectedF0   = SpectralConfig::REF_FREQ;
+
+    // Envelope & Voice Pitch State
+    float attackTime  = 0.30f;
+    float decayTime   = 0.90f;
+    float sustainLvl  = 0.80f;
+    float releaseTime = 1.40f;
+
+    int envState = 0; // 0: Idle, 1: Attack, 2: Decay, 3: Sustain, 4: Release
+    float envLevel = 0.0f;
+    float noteVelocity = 0.0f;
+    int rawNote = 60;
+    int currentNote = 60;
+    float baseFreq = 261.625565f;
+    float pitchBendSemitones = 0.0f;
+
+    // Fast Xorshift32 PRNG state
+    int rngState = 246353424;
+    int triggerCount = 1;
+
+    void init()
+    {
+        sampleNativeRate = float (processor.frequency);
+        sampleDetectedF0 = SpectralConfig::REF_FREQ;
+
+        // Precompute Hann window, bit-reversal indices, and IFFT twiddle factors
+        for (int i = 0; i < SpectralConfig::FFT_SIZE; ++i)
+        {
+            wrap<SpectralConfig::FFT_SIZE> idx = wrap<SpectralConfig::FFT_SIZE> (i);
+            float phase = SpectralConfig::TWO_PI * float (i) / float (SpectralConfig::FFT_SIZE);
+            hannWindow[idx] = 0.5f * (1.0f - cos (phase));
+
+            int rev = 0;
+            int n = i;
+            for (int bit = 0; bit < 12; ++bit)
+            {
+                rev = (rev << 1) | (n & 1);
+                n >>= 1;
+            }
+            bitRevTable[idx] = rev;
+        }
+
+        for (int k = 0; k < SpectralConfig::HALF_FFT; ++k)
+        {
+            wrap<SpectralConfig::HALF_FFT> idx = wrap<SpectralConfig::HALF_FFT> (k);
+            float angle = SpectralConfig::TWO_PI * float (k) / float (SpectralConfig::FFT_SIZE);
+            twiddleCos[idx] = cos (angle);
+            twiddleSin[idx] = sin (angle);
+        }
+
+        // Explicitly zero the spectral table so no default sound contaminates loaded samples
+        for (int f = 0; f < SpectralConfig::NUM_FRAMES; ++f)
+        {
+            let frameIdx = wrap<SpectralConfig::NUM_FRAMES> (f);
+            for (wrap<SpectralConfig::NUM_BINS> b)
+            {
+                spectralTable[frameIdx][b] = 0.0f;
+            }
+        }
+
+        updateQuantizationTables();
+    }
+
+    int snapMidiNoteToScale (int midiNote)
+    {
+        int scaleMask = SpectralConfig::getScaleMask (curScaleType);
+        int bestNote = midiNote;
+        int minSteps = 100;
+
+        for (int delta = -6; delta <= 6; ++delta)
+        {
+            int cand = midiNote + delta;
+            if (cand < 0 || cand > 127)
+                continue;
+
+            int pc = (cand - curRootKey) % 12;
+            if (pc < 0)
+                pc += 12;
+
+            if ((scaleMask & (1 << pc)) != 0)
+            {
+                int steps = abs (delta);
+                if (steps < minSteps)
+                {
+                    minSteps = steps;
+                    bestNote = cand;
+                }
+            }
+        }
+
+        return clamp (bestNote, 0, 127);
+    }
+
+    void updateVoiceBasePitch()
+    {
+        currentNote = (curQuantMode != 0) ? snapMidiNoteToScale (rawNote) : rawNote;
+        baseFreq = 440.0f * pow (2.0f, (float (currentNote) - 69.0f) / 12.0f);
+    }
+
+    void updateQuantizationTables()
+    {
+        float effectiveF0 = (sampleDetectedF0 > 1.0f) ? sampleDetectedF0 : SpectralConfig::REF_FREQ;
+        float effectiveFs = (sampleNativeRate > 1.0f) ? sampleNativeRate : float (processor.frequency);
+
+        float pitchMul = pow (2.0f, pitchBendSemitones / 12.0f);
+        float playbackRate = max (1e-6f, (baseFreq * pitchMul) / effectiveF0);
+        float fFund = effectiveF0 * playbackRate;
+
+        float binToSoundHz = (effectiveFs / float (SpectralConfig::FFT_SIZE)) * playbackRate;
+        float soundHzToBin = 1.0f / max (1e-9f, binToSoundHz);
+
+        float subBound  = 0.85f * fFund;
+        float fundBound = 1.15f * fFund;
+
+        int scaleMask = SpectralConfig::getScaleMask (curScaleType);
+        float protectHz = max (100.0f, curHfProtect);
+        float invProtectHz = 1.0f / protectHz;
+
+        // Bin 0 (DC) is always in Zone 1 (Sub-Fundamental)
+        wrap<SpectralConfig::NUM_BINS> bin0 = wrap<SpectralConfig::NUM_BINS> (0);
+        binZone[bin0] = 1;
+        targetCenterBin[bin0] = 1;
+        binAlpha[bin0] = 0.0f;
+        deleteGain[bin0] = 1.0f;
+
+        for (int k = 1; k < SpectralConfig::NUM_BINS; ++k)
+        {
+            wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (k);
+            float fSound = float (k) * binToSoundHz;
+
+            if (fSound < subBound)
+            {
+                binZone[bin] = 1;
+                targetCenterBin[bin] = clamp (k, 1, 2047);
+                binAlpha[bin] = 0.0f;
+                deleteGain[bin] = 1.0f;
+            }
+            else if (fSound <= fundBound)
+            {
+                binZone[bin] = 2;
+                targetCenterBin[bin] = clamp (k, 1, 2047);
+                binAlpha[bin] = 0.0f;
+                deleteGain[bin] = 1.0f;
+            }
+            else
+            {
+                binZone[bin] = 3;
+
+                // Continuous MIDI note number: 69.0 + 12.0 * log2(fSound / 440.0)
+                float m = 69.0f + 12.0f * log (max (1e-6f, fSound) / 440.0f) * 1.44269504089f;
+                int mInt = int (rint (m));
+
+                int bestMidi = mInt;
+                float minDist = 1000.0f;
+
+                for (int delta = -6; delta <= 6; ++delta)
+                {
+                    int candMidi = mInt + delta;
+                    int pc = (candMidi - curRootKey) % 12;
+                    if (pc < 0)
+                        pc += 12;
+
+                    if ((scaleMask & (1 << pc)) != 0)
+                    {
+                        float dist = abs (m - float (candMidi));
+                        if (dist < minDist)
+                        {
+                            minDist = dist;
+                            bestMidi = candMidi;
+                        }
+                    }
+                }
+
+                float fTarget = 440.0f * pow (2.0f, (float (bestMidi) - 69.0f) / 12.0f);
+                float kTarget = fTarget * soundHzToBin;
+                targetCenterBin[bin] = clamp (int (rint (kTarget)), 1, 2047);
+
+                // Smooth one-octave rolloff above hfProtect
+                float alpha = curRetuneAmount;
+                if (fSound > protectHz)
+                {
+                    float t = clamp ((fSound - protectHz) * invProtectHz, 0.0f, 1.0f);
+                    float oneMinusT = 1.0f - t;
+                    alpha = curRetuneAmount * oneMinusT * oneMinusT;
+                }
+                binAlpha[bin] = alpha;
+
+                // Gaussian passband gain for Delete mode
+                float d = abs (m - float (bestMidi));
+                deleteGain[bin] = exp (-8.0f * d * d);
+            }
+        }
+    }
+
+    event markerPos    (float v) { targetMarkerPos    = clamp (v, 0.0f, 1.0f); }
+    event markerWidth  (float v) { targetMarkerWidth  = clamp (v, 0.0f, 1.0f); }
+    event spectralTilt (float v) { targetSpectralTilt = clamp (v, 0.0f, 1.0f); }
+    event stereoWidth  (float v) { targetStereoWidth  = clamp (v, 0.0f, 1.0f); }
+    event attack       (float v) { attackTime  = max (0.002f, v); }
+    event decay        (float v) { decayTime   = max (0.005f, v); }
+    event sustain      (float v) { sustainLvl  = clamp (v, 0.0f, 1.0f); }
+    event release      (float v) { releaseTime = max (0.005f, v); }
+
+    event quantMode (int v)
+    {
+        curQuantMode = clamp (v, 0, 2);
+        updateVoiceBasePitch();
+        updateQuantizationTables();
+    }
+
+    event rootKey (int v)
+    {
+        curRootKey = clamp (v, 0, 11);
+        updateVoiceBasePitch();
+        updateQuantizationTables();
+    }
+
+    event scaleType (int v)
+    {
+        curScaleType = clamp (v, 0, 7);
+        updateVoiceBasePitch();
+        updateQuantizationTables();
+    }
+
+    event retuneAmount (float v)
+    {
+        curRetuneAmount = clamp (v, 0.0f, 1.0f);
+        updateQuantizationTables();
+    }
+
+    event hfProtect (float v)
+    {
+        curHfProtect = clamp (v, 1000.0f, 16000.0f);
+        updateQuantizationTables();
+    }
+
+    event subClean (float v)
+    {
+        curSubClean = clamp (v, 0.0f, 1.0f);
+    }
+
+    event sampleInfo (SpectralConfig::SampleInfo info)
+    {
+        sampleNativeRate = (info.sampleRate > 1.0f) ? info.sampleRate : float (processor.frequency);
+        sampleDetectedF0 = (info.detectedF0 > 1.0f) ? info.detectedF0 : SpectralConfig::REF_FREQ;
+        updateQuantizationTables();
+    }
+
+    event frameUpload (SpectralConfig::FrameData f)
+    {
+        int idx = clamp (f.frameIndex, 0, SpectralConfig::NUM_FRAMES - 1);
+        spectralTable[wrap<SpectralConfig::NUM_FRAMES> (idx)] = f.bins;
+    }
+
+    event voiceIn (SpectralConfig::VoiceEvent ev)
+    {
+        if (ev.type == 1) // NoteOn
+        {
+            rawNote = ev.note;
+            noteVelocity = ev.velocity;
+            updateVoiceBasePitch();
+            updateQuantizationTables();
+
+            // Decorrelate PRNG per voice trigger
+            ++triggerCount;
+            rngState ^= (rawNote * 747796405 + triggerCount * int32 (2891336453i64));
+            if (rngState == 0)
+                rngState = 135792468;
+
+            // Reset circular OLA buffer and pre-fill 4 overlapping hops
+            for (int i = 0; i < SpectralConfig::OLA_SIZE; ++i)
+            {
+                wrap<SpectralConfig::OLA_SIZE> idx = wrap<SpectralConfig::OLA_SIZE> (i);
+                olaLeft[idx] = 0.0f;
+                olaRight[idx] = 0.0f;
+            }
+
+            writePos = 0;
+            totalReadSamples = 0.0;
+            totalWrittenSamples = 0.0;
+
+            for (int h = 0; h < 4; ++h)
+            {
+                synthesizeHop();
+                totalWrittenSamples += float64 (SpectralConfig::HOP_SIZE);
+            }
+
+            envState = 1; // Attack
+        }
+        else if (ev.type == 2) // NoteOff
+        {
+            if (envState != 0)
+                envState = 4; // Release
+        }
+        else if (ev.type == 3) // PitchBend
+        {
+            if (abs (ev.bendSemitones - pitchBendSemitones) > 1e-5f)
+            {
+                pitchBendSemitones = ev.bendSemitones;
+                if (envState != 0 && curQuantMode != 0)
+                    updateQuantizationTables();
+            }
+        }
+        else if (ev.type == 4) // AllNotesOff
+        {
+            envState = 0;
+            envLevel = 0.0f;
+        }
+    }
+
+    float nextRandomPhase()
+    {
+        int x = rngState;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        if (x == 0)
+            x = 987654321;
+        rngState = x;
+        float norm = float (x & 0x00FFFFFF) / 16777216.0f;
+        return norm * SpectralConfig::TWO_PI;
+    }
+
+    void probeSpectralTable()
+    {
+        float halfW = curMarkerWidth * 0.5f;
+        float lowNorm  = max (0.0f, curMarkerPos - halfW);
+        float highNorm = min (1.0f, curMarkerPos + halfW);
+
+        float fLow  = lowNorm  * 127.0f;
+        float fHigh = highNorm * 127.0f;
+        float span  = fHigh - fLow;
+
+        if (span < 0.001f)
+        {
+            // Single localized slice with smooth linear frame interpolation
+            int i0 = clamp (int (floor (fLow)), 0, 127);
+            int i1 = clamp (i0 + 1, 0, 127);
+            float frac = fLow - float (i0);
+            float invFrac = 1.0f - frac;
+
+            wrap<SpectralConfig::NUM_FRAMES> f0 = wrap<SpectralConfig::NUM_FRAMES> (i0);
+            wrap<SpectralConfig::NUM_FRAMES> f1 = wrap<SpectralConfig::NUM_FRAMES> (i1);
+
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                probedMags[bin] = spectralTable[f0][bin] * invFrac + spectralTable[f1][bin] * frac;
+            }
+        }
+        else
+        {
+            // Average magnitudes across all frames inside [Position - Width/2, Position + Width/2]
+            int startIdx = clamp (int (floor (fLow)), 0, 127);
+            int endIdx   = clamp (int (ceil  (fHigh)), 0, 127);
+
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                probedMags[bin] = 0.0f;
+            }
+
+            float totalWeight = 0.0f;
+            for (int f = startIdx; f <= endIdx; ++f)
+            {
+                float w = 1.0f;
+                if (float (f) < fLow)
+                    w = max (0.0f, 1.0f - (fLow - float (f)));
+                else if (float (f) > fHigh)
+                    w = max (0.0f, 1.0f - (float (f) - fHigh));
+
+                if (w > 0.0f)
+                {
+                    wrap<SpectralConfig::NUM_FRAMES> frame = wrap<SpectralConfig::NUM_FRAMES> (f);
+                    for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+                    {
+                        wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                        probedMags[bin] += spectralTable[frame][bin] * w;
+                    }
+                    totalWeight += w;
+                }
+            }
+
+            float invWeight = (totalWeight > 0.0001f) ? (1.0f / totalWeight) : 1.0f;
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                probedMags[bin] *= invWeight;
+            }
+        }
+
+        // Apply Spectral Tilt / HF Damping curve
+        float tiltAmount = curSpectralTilt * 20.0f;
+        for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+        {
+            wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+            float normBin = float (b) / 2048.0f;
+            float hfGain = 1.0f / (1.0f + tiltAmount * normBin * normBin);
+            probedMags[bin] *= hfGain;
+        }
+
+        // Three-Zone Spectral Autotune (precomputed maps, zero math intrinsics in inner loop)
+        if (curQuantMode == 0)
+            return;
+
+        float subGain = 1.0f - curSubClean;
+
+        if (curQuantMode == 1) // Mode 1: Snap (3-Bin Bell Energy Reassignment)
+        {
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                quantMags[bin] = 0.0f;
+            }
+
+            for (int b = 1; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                if (binZone[bin] == 3)
+                {
+                    float mag = probedMags[bin];
+                    int kc = targetCenterBin[bin];
+                    quantMags[wrap<SpectralConfig::NUM_BINS> (kc - 1)] += 0.25f * mag;
+                    quantMags[wrap<SpectralConfig::NUM_BINS> (kc    )] += 0.50f * mag;
+                    quantMags[wrap<SpectralConfig::NUM_BINS> (kc + 1)] += 0.25f * mag;
+                }
+            }
+
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                int zone = binZone[bin];
+                if (zone == 1)
+                {
+                    probedMags[bin] *= subGain;
+                }
+                else if (zone == 3)
+                {
+                    float alpha = binAlpha[bin];
+                    probedMags[bin] = (1.0f - alpha) * probedMags[bin] + alpha * quantMags[bin];
+                }
+            }
+        }
+        else if (curQuantMode == 2) // Mode 2: Delete (Out-of-Scale Spectral Attenuation)
+        {
+            for (int b = 0; b < SpectralConfig::NUM_BINS; ++b)
+            {
+                wrap<SpectralConfig::NUM_BINS> bin = wrap<SpectralConfig::NUM_BINS> (b);
+                int zone = binZone[bin];
+                if (zone == 1)
+                {
+                    probedMags[bin] *= subGain;
+                }
+                else if (zone == 3)
+                {
+                    float alpha = binAlpha[bin];
+                    float g = deleteGain[bin];
+                    probedMags[bin] *= (1.0f - alpha * (1.0f - g));
+                }
+            }
+        }
+    }
+
+    void runRadix2IFFT()
+    {
+        // Iterative in-place Cooley-Tukey Radix-2 IFFT (N = 4096, 12 stages)
+        for (int stage = 0; stage < 12; ++stage)
+        {
+            int halfSize    = 1 << stage;
+            int step        = halfSize << 1;
+            int twiddleStep = SpectralConfig::HALF_FFT >> stage;
+
+            for (int group = 0; group < SpectralConfig::FFT_SIZE; group += step)
+            {
+                int twIdx = 0;
+                for (int pair = 0; pair < halfSize; ++pair)
+                {
+                    int i1 = group + pair;
+                    int i2 = i1 + halfSize;
+
+                    wrap<SpectralConfig::FFT_SIZE> idx1 = wrap<SpectralConfig::FFT_SIZE> (i1);
+                    wrap<SpectralConfig::FFT_SIZE> idx2 = wrap<SpectralConfig::FFT_SIZE> (i2);
+                    wrap<SpectralConfig::HALF_FFT> tw   = wrap<SpectralConfig::HALF_FFT> (twIdx);
+
+                    float wr = twiddleCos[tw];
+                    float wi = twiddleSin[tw];
+
+                    float r2 = fftReal[idx2];
+                    float im2 = fftImag[idx2];
+
+                    float tr = wr * r2 - wi * im2;
+                    float ti = wr * im2 + wi * r2;
+
+                    fftReal[idx2] = fftReal[idx1] - tr;
+                    fftImag[idx2] = fftImag[idx1] - ti;
+                    fftReal[idx1] = fftReal[idx1] + tr;
+                    fftImag[idx1] = fftImag[idx1] + ti;
+
+                    twIdx += twiddleStep;
+                }
+            }
+        }
+    }
+
+    void synthesizeHop()
+    {
+        probeSpectralTable();
+
+        // Pack conjugate-symmetric Left & Right spectra into single complex IFFT:
+        // Z[k] = X_L[k] + i * X_R[k]  =>  IFFT(Z) = x_L[n] + i * x_R[n]
+        // DC (bin 0) and Nyquist (bin 2048)
+        float dcMag  = probedMags[wrap<SpectralConfig::NUM_BINS> (0)];
+        float nyqMag = probedMags[wrap<SpectralConfig::NUM_BINS> (2048)];
+
+        wrap<SpectralConfig::FFT_SIZE> rev0    = wrap<SpectralConfig::FFT_SIZE> (bitRevTable[wrap<SpectralConfig::FFT_SIZE> (0)]);
+        wrap<SpectralConfig::FFT_SIZE> rev2048 = wrap<SpectralConfig::FFT_SIZE> (bitRevTable[wrap<SpectralConfig::FFT_SIZE> (2048)]);
+
+        fftReal[rev0]    = dcMag;
+        fftImag[rev0]    = dcMag;
+        fftReal[rev2048] = nyqMag;
+        fftImag[rev2048] = nyqMag;
+
+        for (int k = 1; k < SpectralConfig::HALF_FFT; ++k)
+        {
+            float mag = probedMags[wrap<SpectralConfig::NUM_BINS> (k)];
+
+            float phiL = nextRandomPhase();
+            float phiR = nextRandomPhase();
+
+            float aL = mag * cos (phiL);
+            float bL = mag * sin (phiL);
+            float aR = mag * cos (phiR);
+            float bR = mag * sin (phiR);
+
+            // Positive frequency bin k: (aL - bR) + i*(bL + aR)
+            wrap<SpectralConfig::FFT_SIZE> revPos = wrap<SpectralConfig::FFT_SIZE> (bitRevTable[wrap<SpectralConfig::FFT_SIZE> (k)]);
+            fftReal[revPos] = aL - bR;
+            fftImag[revPos] = bL + aR;
+
+            // Negative frequency bin (4096 - k): (aL + bR) + i*(-bL + aR)
+            int negBin = SpectralConfig::FFT_SIZE - k;
+            wrap<SpectralConfig::FFT_SIZE> revNeg = wrap<SpectralConfig::FFT_SIZE> (bitRevTable[wrap<SpectralConfig::FFT_SIZE> (negBin)]);
+            fftReal[revNeg] = aL + bR;
+            fftImag[revNeg] = -bL + aR;
+        }
+
+        runRadix2IFFT();
+
+        // Clear the newly entered 1024-sample tail slot [writePos + 3072 .. writePos + 4095]
+        for (int i = 3072; i < SpectralConfig::FFT_SIZE; ++i)
+        {
+            wrap<SpectralConfig::OLA_SIZE> dst = wrap<SpectralConfig::OLA_SIZE> ((writePos + i) & SpectralConfig::OLA_MASK);
+            olaLeft[dst]  = 0.0f;
+            olaRight[dst] = 0.0f;
+        }
+
+        // Window and Overlap-Add into circular L/R buffers
+        // Scaling factor compensates 1/4096 IFFT normalization and global table normalization
+        const float synthScale = 540.0f / float (SpectralConfig::FFT_SIZE);
+
+        for (int i = 0; i < SpectralConfig::FFT_SIZE; ++i)
+        {
+            wrap<SpectralConfig::FFT_SIZE> src = wrap<SpectralConfig::FFT_SIZE> (i);
+            wrap<SpectralConfig::OLA_SIZE> dst = wrap<SpectralConfig::OLA_SIZE> ((writePos + i) & SpectralConfig::OLA_MASK);
+
+            float w = hannWindow[src] * synthScale;
+            olaLeft[dst]  += fftReal[src] * w;
+            olaRight[dst] += fftImag[src] * w;
+        }
+
+        writePos = (writePos + SpectralConfig::HOP_SIZE) & SpectralConfig::OLA_MASK;
+    }
+
+    float readCubicOLA (const float[SpectralConfig::OLA_SIZE]& buf, float pos)
+    {
+        int i1 = int (floor (pos));
+        float t = pos - float (i1);
+
+        float y0 = buf[wrap<SpectralConfig::OLA_SIZE> ((i1 - 1) & SpectralConfig::OLA_MASK)];
+        float y1 = buf[wrap<SpectralConfig::OLA_SIZE> ( i1      & SpectralConfig::OLA_MASK)];
+        float y2 = buf[wrap<SpectralConfig::OLA_SIZE> ((i1 + 1) & SpectralConfig::OLA_MASK)];
+        float y3 = buf[wrap<SpectralConfig::OLA_SIZE> ((i1 + 2) & SpectralConfig::OLA_MASK)];
+
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+
+        return ((c3 * t + c2) * t + c1) * t + c0;
+    }
+
+    void main()
+    {
+        float sampleRate = float (processor.frequency);
+        float invSampleRate = 1.0f / max (1.0f, sampleRate);
+
+        loop
+        {
+            // Smooth real-time scan parameters
+            curMarkerPos    += (targetMarkerPos    - curMarkerPos)    * 0.002f;
+            curMarkerWidth  += (targetMarkerWidth  - curMarkerWidth)  * 0.002f;
+            curSpectralTilt += (targetSpectralTilt - curSpectralTilt) * 0.002f;
+            curStereoWidth  += (targetStereoWidth  - curStereoWidth)  * 0.002f;
+
+            if (envState == 0)
+            {
+                out <- float<2> (0.0f, 0.0f);
+                advance();
+                continue;
+            }
+
+            // Update ADSR envelope
+            if (envState == 1) // Attack
+            {
+                float inc = invSampleRate / attackTime;
+                envLevel += inc;
+                if (envLevel >= 1.0f)
+                {
+                    envLevel = 1.0f;
+                    envState = 2;
+                }
+            }
+            else if (envState == 2) // Decay
+            {
+                float coeff = exp (-invSampleRate / (decayTime * 0.25f));
+                envLevel = sustainLvl + (envLevel - sustainLvl) * coeff;
+                if (abs (envLevel - sustainLvl) < 0.0005f)
+                {
+                    envLevel = sustainLvl;
+                    envState = 3;
+                }
+            }
+            else if (envState == 3) // Sustain
+            {
+                envLevel = sustainLvl;
+            }
+            else if (envState == 4) // Release
+            {
+                float coeff = exp (-invSampleRate / (releaseTime * 0.25f));
+                envLevel *= coeff;
+                if (envLevel < 0.0001f)
+                {
+                    envLevel = 0.0f;
+                    envState = 0;
+                    out <- float<2> (0.0f, 0.0f);
+                    advance();
+                    continue;
+                }
+            }
+
+            // Synthesize new Paulstretch hops ahead of the read pointer
+            while (totalWrittenSamples - totalReadSamples < float64 (SpectralConfig::FFT_SIZE))
+            {
+                synthesizeHop();
+                totalWrittenSamples += float64 (SpectralConfig::HOP_SIZE);
+            }
+
+            // Cubic-interpolated circular OLA readout calibrated to detected F0
+            float effectiveF0 = (sampleDetectedF0 > 1.0f) ? sampleDetectedF0 : SpectralConfig::REF_FREQ;
+            float pitchMul = pow (2.0f, pitchBendSemitones / 12.0f);
+            float playbackRate = (baseFreq * pitchMul) / effectiveF0;
+
+            float readIdx = float (fmod (totalReadSamples, float64 (SpectralConfig::OLA_SIZE)));
+            float rawL = readCubicOLA (olaLeft, readIdx);
+            float rawR = readCubicOLA (olaRight, readIdx);
+
+            // Stereo width blend (0.0 = mono sum, 1.0 = full phase-decorrelated stereo)
+            float mid  = 0.5f * (rawL + rawR);
+            float side = 0.5f * (rawL - rawR) * curStereoWidth;
+
+            float amp = envLevel * noteVelocity;
+            out <- float<2> ((mid + side) * amp, (mid - side) * amp);
+
+            totalReadSamples += float64 (playbackRate);
+            advance();
+        }
+    }
+}
+
+processor MasterStage
+{
+    input stream float<2> in;
+    input event float masterGain;
+    output stream float<2> out;
+
+    float targetGain = 0.5f;
+    float currentGain = 0.5f;
+
+    event masterGain (float dB)
+    {
+        targetGain = pow (10.0f, clamp (dB, -60.0f, 18.0f) * 0.05f);
+    }
+
+    void main()
+    {
+        loop
+        {
+            currentGain += (targetGain - currentGain) * 0.002f;
+            float<2> s = in * currentGain;
+
+            // Gentle soft-clip protection for dense polyphonic chords
+            float l = s[0] / (1.0f + abs (s[0]) * 0.12f);
+            float r = s[1] / (1.0f + abs (s[1]) * 0.12f);
+
+            out <- float<2> (l, r);
+            advance();
+        }
+    }
+}
