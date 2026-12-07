@@ -22,7 +22,7 @@ This plugin started from trying to recreate my FL Studio workflow of dragging an
 * **Cmajor wrapper format:** Shipped as a raw Cmajor patch rather than a compiled native plugin binary, so standard VST3/CLAP host integration features depend on the Cmajor wrapper.
 * **UI quirks:** Like my other quick Cmajor releases, the UI still needs a bit of final polish (including shared wrapper window/drag quirks) that is left as-is for now.
 * The code is full of typical for AI weird terms, technobabble or general verbosity.
-* **Loaded samples are dropped after plugin window is closed.**
+* **WARNING: Loaded samples are dropped after plugin window is closed!**
 
 ## Roadmap
 
